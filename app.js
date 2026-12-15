@@ -1,6 +1,7 @@
 (function () {
   'use strict';
   const Z = globalThis.ZfsCalc;
+  const D = globalThis.ZfsDrives;
   const $ = (id) => document.getElementById(id);
   const form = $('form');
   const f = form.elements;
@@ -12,6 +13,8 @@
 
   let failed = new Set();
   let current = null;
+  let drives = []; // from the pasted script output; .use starts off for drives that hold data
+  let pasteError = '';
   let shape = '';
 
   // ---------- helpers ----------
@@ -63,7 +66,6 @@
     const kind = layout === 'mirror' ? `${width}-way mirror` : `${width}-wide ${Z.LAYOUTS[layout].short}`;
     return `${vdevs} × ${kind}`;
   }
-  const led = () => el('span', { class: 'led', 'aria-hidden': 'true' });
 
   // ---------- form ----------
   const options = (select, list) => select.replaceChildren(...list.map(([value, label]) => el('option', { value }, label)));
@@ -175,7 +177,7 @@
         }
         const name = layout === 'stripe' ? `stripe-${v}` : `${layout}-${v}`;
         groups.push(el('div', { class: 'vdev', role: 'group', 'aria-label': name },
-          el('header', {}, name, el('span', { class: 'tag' }, led(), el('span', { class: 'word' }))), slots));
+          el('header', {}, name, el('span', { class: 'word' })), slots));
       }
       for (const [name, count] of [['spares', spares], ['unused', p.unused]]) {
         if (!count) continue;
@@ -209,7 +211,7 @@
         + (atLimit ? `${plural(atLimit, 'vdev')} cannot lose another drive.` : 'Every vdev can still lose another drive.'),
       lost: `Pool lost. ${plural(counts.filter((n) => n > r.tolerance).length, 'vdev')} lost more drives than the layout can cover, and that takes the whole pool with it.`,
     }[state];
-    fill('pool-state', led(), el('span', {}, text));
+    $('pool-state').textContent = text;
     $('fail-reset').disabled = failed.size === 0;
     $('fail-random').disabled = failed.size === width * vdevs;
   }
@@ -231,7 +233,7 @@
     }
     fill('survival', ...rows);
     const facts = [
-      ['Chance of losing the pool in a year', risk(r.annualLoss)],
+      ['Yearly chance of pool loss', risk(r.annualLoss)],
       ['Drive failures to expect', r.drivesLostPerYear >= 1 ? `${number(r.drivesLostPerYear, 1)} a year` : `1 every ${number(1 / r.drivesLostPerYear, 1)} years`],
       ['Resilver after a failure', r.tolerance ? `${hours(r.resilverBest)} to ${hours(r.resilverBusy)}` : 'Not possible'],
     ];
@@ -244,12 +246,12 @@
     const s = p.performance;
     const rs = f.recordsize.selectedOptions[0].text.split(' ')[0];
     const rows = [
-      [`Random read, ${rs} records`, `${iops(s.readIops)} IOPS`, s.factors.readIops],
-      [`Random write, ${rs} records`, `${iops(s.writeIops)} IOPS`, s.factors.writeIops],
+      [`Random read, ${rs}`, `${iops(s.readIops)} IOPS`, s.factors.readIops],
+      [`Random write, ${rs}`, `${iops(s.writeIops)} IOPS`, s.factors.writeIops],
       ['Sequential read', speed(s.readMBps), s.factors.readMBps],
       ['Sequential write', speed(s.writeMBps), s.factors.writeMBps],
     ];
-    fill('speed', head('Workload', 'Whole pool', 'Compared with one drive'),
+    fill('speed', head('Workload', 'Whole pool', 'Vs. one drive'),
       el('tbody', {}, ...rows.map(([name, value, x]) => el('tr', {}, el('th', { scope: 'row' }, name), el('td', {}, value), el('td', {}, `${number(x)}×`)))));
     $('speed-note').textContent = 'Uncached estimates with many requests in flight. A single file copy usually reaches less, and reads served from RAM are much faster.';
   }
@@ -284,9 +286,9 @@
   }
 
   function renderNotes(p) {
-    const words = { lost: 'Danger', degraded: 'Caution', info: 'Note' };
+    const words = { lost: 'Danger:', degraded: 'Caution:' };
     fill('notes', ...notesFor(p).map(([state, text]) =>
-      el('li', {}, el('span', { class: 'tag', 'data-state': state }, led(), words[state]), el('span', {}, text))));
+      el('li', { 'data-state': state }, ...(words[state] ? [el('strong', {}, words[state]), ' '] : []), text)));
   }
 
   function renderCompare(p) {
@@ -308,6 +310,52 @@
     fill('compare', head('Layout', 'Usable', 'Read IOPS', 'Write IOPS', 'Seq. write', 'Always survives', 'Yearly loss risk'), el('tbody', {}, ...rows));
   }
 
+  /** Rebuilt only on paste, so ticking a box keeps its focus. */
+  function renderPicks() {
+    $('picks').hidden = drives.length === 0;
+    fill('picks', ...drives.map((d, i) => {
+      const box = el('input', { type: 'checkbox', 'data-pick': i });
+      box.checked = d.use;
+      return el('li', {}, el('label', {}, box, el('span', {}, d.id),
+        el('small', {}, `${d.dev}, ${tb(d.bytes)}${d.data ? `, has data: ${d.data}` : ''}`)));
+    }));
+  }
+
+  function renderCommand(p) {
+    const need = D.drivesNeeded(p);
+    $('need').textContent = `${plural(need, 'drive')} of about ${number(p.config.sizeTB, 2)} TB`;
+    $('script').textContent = D.script(p);
+
+    const chosen = drives.filter((d) => d.use);
+    const ready = chosen.length === need;
+    const status = $('paste-status');
+    status.dataset.state = pasteError ? 'lost' : '';
+    status.textContent = pasteError || (!drives.length ? ''
+      : ready ? `${need === 1 ? 'The 1 drive' : `All ${need} drives`} your plan needs ${need === 1 ? 'is' : 'are'} selected.`
+        : `Your plan needs ${plural(need, 'drive')} and ${chosen.length} ${chosen.length === 1 ? 'is' : 'are'} selected. `
+          + (chosen.length > need ? `Untick ${chosen.length - need}.`
+            : drives.length >= need ? `Tick ${need - chosen.length} more. Drives that already hold data start unticked.` : 'Change the plan to match, or run the script again.'));
+
+    const cautions = [];
+    const withData = chosen.filter((d) => d.data).length;
+    if (withData) cautions.push(`${plural(withData, 'selected drive')} already ${withData === 1 ? 'has' : 'have'} partitions or data on ${withData === 1 ? 'it' : 'them'}. Make sure you no longer need what's there. ZFS may refuse to use ${withData === 1 ? 'the drive' : 'those drives'} until you wipe ${withData === 1 ? 'it' : 'them'}.`);
+    const pooled = chosen.filter((d) => (d.data || '').includes('zfs_member')).length;
+    if (pooled) cautions.push(`${plural(pooled, 'selected drive')} ${pooled === 1 ? 'has' : 'have'} a ZFS label and may belong to an existing pool.`);
+    if (chosen.some((d) => !D.sizeMatches(d, p.config.sizeTB))) cautions.push(`Some selected drives are not ${number(p.config.sizeTB, 2)} TB, so the space shown above will be wrong.`);
+    $('paste-caution').hidden = !cautions.length;
+    fill('paste-caution', el('strong', {}, 'Caution:'), ` ${cautions.join(' ')}`);
+
+    const placeholders = !drives.length && !pasteError;
+    const show = ready || placeholders;
+    $('command-box').hidden = !show;
+    $('copy-command').disabled = !show;
+    $('command').textContent = show ? Z.command(p, (n) => `/dev/disk/by-id/${ready ? chosen[n - 1].id : `DRIVE${n}`}`) : '';
+    $('command-note').textContent = ready
+      ? 'Run this as root. It erases every drive it names. To preview the layout without changing anything, add -n after "create".'
+      : placeholders ? 'The DRIVE names are placeholders until you paste your drive list above.'
+        : 'The command appears here once the right number of drives is selected.';
+  }
+
   function render() {
     const config = readForm();
     const p = Z.plan(config);
@@ -326,7 +374,7 @@
     renderSpeed(p);
     renderNotes(p);
     renderCompare(p);
-    $('command').textContent = Z.command(p, (n) => `/dev/disk/by-id/DRIVE${n}`);
+    renderCommand(p);
     try { history.replaceState(null, '', toHash(config)); } catch { /* some browsers limit how often this runs */ }
   }
 
@@ -386,6 +434,18 @@
     render();
     $('compare').querySelector('[aria-current] button')?.focus({ preventScroll: true });
   });
+  $('paste').addEventListener('input', () => {
+    const result = D.parse($('paste').value);
+    pasteError = result.error || '';
+    drives = result.drives.map((d) => ({ ...d, use: !d.data }));
+    renderPicks();
+    renderCommand(current);
+  });
+  $('picks').addEventListener('change', (e) => {
+    drives[Number(e.target.dataset.pick)].use = e.target.checked;
+    renderCommand(current);
+  });
+  $('copy-script').addEventListener('click', (e) => copy(e.currentTarget, $('script').textContent));
   $('share').addEventListener('click', (e) => copy(e.currentTarget, location.href));
   $('copy-command').addEventListener('click', (e) => copy(e.currentTarget, $('command').textContent));
   window.addEventListener('hashchange', () => { loadHash(); render(); });
