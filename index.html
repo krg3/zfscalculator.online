@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZFS Calculator: plan pool capacity, speed and resiliency</title>
+<meta name="description" content="Plan a ZFS pool. Enter your drives and layout to see usable space, estimated IOPS and throughput, failure tolerance and resilver time.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cg fill='%23257de0'%3E%3Crect x='3' y='5' width='7' height='22' rx='2'/%3E%3Crect x='12.5' y='5' width='7' height='22' rx='2'/%3E%3Crect x='22' y='5' width='7' height='22' rx='2'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script src="calc.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>ZFS Calculator</h1>
+  <p>Plan a pool before you buy the drives or run <code>zpool create</code>.</p>
+</header>
+
+<div class="columns">
+  <form id="form" autocomplete="off" aria-label="Pool settings">
+    <fieldset>
+      <legend>Drives</legend>
+      <div class="pair">
+        <label>Total drives <input name="disks" type="number" min="1" max="500" step="1" inputmode="numeric"></label>
+        <label>Size of each (TB) <input name="sizeTB" type="number" min="0.01" max="1000" step="any" inputmode="decimal"></label>
+      </div>
+      <label>Drive type <select name="media"></select></label>
+      <label>Interface <select name="iface"></select></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Layout</legend>
+      <label>Topology <select name="layout"></select></label>
+      <div class="pair">
+        <label>Number of vdevs <input name="vdevs" type="number" min="1" max="500" step="1" inputmode="numeric" aria-describedby="shape"></label>
+        <label>Drives per vdev <input name="width" type="number" min="1" max="500" step="1" inputmode="numeric" aria-describedby="shape"></label>
+      </div>
+      <p id="shape" class="hint"></p>
+      <label>Hot spares <input name="spares" type="number" min="0" max="499" step="1" inputmode="numeric"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Block sizes</legend>
+      <div class="pair">
+        <label>Record size
+          <select name="recordsize">
+            <option value="4096">4K</option><option value="8192">8K</option>
+            <option value="16384">16K</option><option value="32768">32K</option>
+            <option value="65536">64K</option><option value="131072">128K (default)</option>
+            <option value="262144">256K</option><option value="524288">512K</option>
+            <option value="1048576">1M</option>
+          </select>
+        </label>
+        <label>Sector size
+          <select name="ashift">
+            <option value="9">512 B (ashift 9)</option>
+            <option value="12">4K (ashift 12)</option>
+            <option value="13">8K (ashift 13)</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">For VM disks and iSCSI, use the volblocksize, usually 16K. For large media files, 1M.</p>
+    </fieldset>
+
+    <details>
+      <summary>Drive speed and failure rate</summary>
+      <p class="hint">Typical sustained figures for the drive you chose. Replace them with your datasheet or benchmark numbers.</p>
+      <div class="pair">
+        <label>Read IOPS (4K) <input name="readIops" type="number" min="1" step="any"></label>
+        <label>Write IOPS (4K) <input name="writeIops" type="number" min="1" step="any"></label>
+        <label>Read MB/s <input name="readMBps" type="number" min="1" step="any"></label>
+        <label>Write MB/s <input name="writeMBps" type="number" min="1" step="any"></label>
+        <label>Failures per year (%) <input name="afr" type="number" min="0.01" max="99" step="any"></label>
+        <label>Hours to swap a drive <input name="replaceHours" type="number" min="0" step="any"></label>
+      </div>
+    </details>
+
+    <button type="button" id="share" class="wide">Copy link to this plan</button>
+  </form>
+
+  <main>
+    <p id="error" class="error" role="alert" hidden></p>
+    <div id="results">
+      <section aria-labelledby="h-space">
+        <h2 id="h-space">Usable space</h2>
+        <p class="hero"><strong id="usable"></strong> <span id="usable-tb"></span></p>
+        <p id="space-note" class="lede"></p>
+        <div id="space-bar" class="bar" aria-hidden="true"></div>
+        <ul id="space-key" class="key"></ul>
+      </section>
+
+      <section aria-labelledby="h-bays">
+        <div class="head">
+          <h2 id="h-bays">Failure tolerance</h2>
+          <div class="actions">
+            <button type="button" id="fail-random">Fail a random drive</button>
+            <button type="button" id="fail-reset">Reset</button>
+          </div>
+        </div>
+        <p id="tolerance" class="lede"></p>
+        <p id="pool-state" class="state" role="status"></p>
+        <div id="bays" class="bays"></div>
+        <div class="two">
+          <div>
+            <h3>Chance of surviving drives failing together</h3>
+            <div id="survival"></div>
+            <p class="hint">Drives chosen at random, before any resilver finishes.</p>
+          </div>
+          <div>
+            <h3>Over time</h3>
+            <dl id="risk" class="facts"></dl>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-speed">
+        <h2 id="h-speed">Estimated speed</h2>
+        <div class="scroll"><table id="speed"></table></div>
+        <p id="speed-note" class="hint"></p>
+      </section>
+
+      <section aria-labelledby="h-notes">
+        <h2 id="h-notes">Things to know about this plan</h2>
+        <ul id="notes" class="notes"></ul>
+      </section>
+
+      <section aria-labelledby="h-compare">
+        <h2 id="h-compare">Other layouts with the same drives</h2>
+        <p class="lede">Select a layout to load it.</p>
+        <div class="scroll"><table id="compare"></table></div>
+      </section>
+
+      <section aria-labelledby="h-command">
+        <div class="head">
+          <h2 id="h-command">Create command</h2>
+          <div class="actions"><button type="button" id="copy-command">Copy command</button></div>
+        </div>
+        <p class="lede">Replace each placeholder with your drive's path. This command erases the drives it names.</p>
+        <pre tabindex="0"><code id="command"></code></pre>
+      </section>
+    </div>
+
+    <section class="method" aria-labelledby="h-method">
+      <h2 id="h-method">How the numbers are worked out</h2>
+      <details>
+        <summary>Space</summary>
+        <p>Uses the OpenZFS allocation rules: parity is added to each row of data sectors, then RAIDZ blocks are padded to a multiple of parity + 1 sectors. ZFS also holds back 1/32 of the pool, up to 128 GiB. Figures are before compression and leave out metadata and snapshots. Drive makers count in TB (1,000⁴ bytes) and ZFS counts in TiB (1,024⁴), so a 16 TB drive shows as 14.6 TiB.</p>
+      </details>
+      <details>
+        <summary>Speed</summary>
+        <p>One operation reads or writes one full record. A mirror vdev reads from every drive and writes at the speed of one. A RAIDZ vdev is counted as one drive for random work, because a full record touches all its data drives. Cache (ARC), compression, sync writes, fragmentation, CPU, controller and network limits are not included, so real results can be far higher or lower.</p>
+      </details>
+      <details>
+        <summary>Risk</summary>
+        <p>Assumes a pool 80% full and drives that fail independently at a constant rate. The resilver range runs from full drive speed, capped at 1,000 MB/s, to a quarter of that on a busy pool. The yearly risk uses the slower time, plus the swap time if there is no hot spare. Real failures cluster by batch, heat, power and age, so treat the yearly risk as a way to compare layouts, not as a prediction.</p>
+      </details>
+    </section>
+  </main>
+</div>
+<noscript><p class="error">This calculator needs JavaScript.</p></noscript>
+</body>
+</html>
